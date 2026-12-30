@@ -4,7 +4,13 @@ import logging
 from datetime import datetime, timezone
 from typing import Protocol
 
-from .errors import FakturamaError
+from .errors import (
+    SAFETY_STOP_STAGES,
+    FakturamaError,
+    UnexpectedDialogError,
+    UserDraftConflictError,
+)
+from .fakturama_db import ProductRow
 from .image_matcher import match_images
 from .models import (
     Product,
@@ -13,6 +19,7 @@ from .models import (
     RunSummary,
     Status,
 )
+from .reconciliation import compare_product
 from .reporting import build_summary, write_report
 from .state import StateStore
 from .validators import group_issues_by_product, validate_products
@@ -21,11 +28,15 @@ logger = logging.getLogger(__name__)
 
 PROCESSABLE = (Status.PENDING, Status.FAILED, Status.NEEDS_REVIEW)
 
+SAFETY_ERRORS = (UserDraftConflictError, UnexpectedDialogError)
+
 
 class FakturamaController(Protocol):
     def ensure_running(self) -> None: ...
 
-    def product_exists(self, item_number: str) -> bool | None: ...
+    def preflight(self) -> None: ...
+
+    def product_rows(self, item_number: str) -> list[ProductRow] | None: ...
 
     def register_product(self, record: ProductRecord) -> None: ...
 
@@ -135,6 +146,28 @@ def process_record(
     controller: FakturamaController,
 ) -> ProductRecord:
     item = record.product.item_number
+
+    def mark(stage: str, message: str | None, status: Status) -> None:
+        record.status = status
+        record.stage = stage
+        record.error = message
+        record.processed_at = _now_iso()
+        state.mark(item, status, stage=stage, error=message)
+
+    def fail(stage: str, message: str, status: Status) -> None:
+        mark(stage, message, status)
+
+    try:
+        controller.preflight()
+    except FakturamaError as exc:
+        status = (
+            Status.NEEDS_REVIEW
+            if isinstance(exc, SAFETY_ERRORS)
+            else Status.FAILED
+        )
+        fail(exc.stage, str(exc), status)
+        return record
+
     record.status = Status.PROCESSING
     record.processed_at = _now_iso()
     record.attempts += 1
@@ -142,47 +175,60 @@ def process_record(
         item, Status.PROCESSING, stage="start", increment_attempt=True
     )
 
-    def fail(stage: str, message: str, status: Status) -> None:
-        record.status = status
-        record.stage = stage
-        record.error = message
-        record.processed_at = _now_iso()
-        state.mark(item, status, stage=stage, error=message)
-
     try:
-        exists = controller.product_exists(item)
-        if exists is None:
+        rows = controller.product_rows(item)
+        if rows is None:
             fail(
                 "check_exists",
                 "não foi possível determinar se o produto já existe",
                 Status.NEEDS_REVIEW,
             )
             return record
-        if exists:
-            record.status = Status.ALREADY_EXISTS
-            record.stage = "check_exists"
-            record.error = None
-            record.processed_at = _now_iso()
-            state.mark(item, Status.ALREADY_EXISTS, stage="check_exists")
+        if rows:
+            issues = compare_product(record.product, rows, record.image_path)
+            if issues:
+                fail(
+                    "check_exists",
+                    "produto já existe no sistema com divergências: "
+                    + "; ".join(issues),
+                    Status.NEEDS_REVIEW,
+                )
+            else:
+                mark("check_exists", None, Status.ALREADY_EXISTS)
             return record
 
         controller.register_product(record)
 
-        verified = controller.product_exists(item)
-        if verified is True:
-            record.status = Status.SUCCESS
-            record.stage = "verify"
-            record.error = None
-            record.processed_at = _now_iso()
-            state.mark(item, Status.SUCCESS, stage="verify")
-        else:
+        rows = controller.product_rows(item)
+        if rows is None:
             fail(
                 "verify",
                 "salvo, mas não foi possível confirmar no sistema",
                 Status.NEEDS_REVIEW,
             )
+        elif not rows:
+            fail(
+                "verify",
+                "salvo, mas não foi encontrado no sistema",
+                Status.NEEDS_REVIEW,
+            )
+        else:
+            issues = compare_product(record.product, rows, record.image_path)
+            if issues:
+                fail(
+                    "verify",
+                    "salvo, mas com divergências: " + "; ".join(issues),
+                    Status.NEEDS_REVIEW,
+                )
+            else:
+                mark("verify", None, Status.SUCCESS)
     except FakturamaError as exc:
-        fail(exc.stage, str(exc), Status.FAILED)
+        status = (
+            Status.NEEDS_REVIEW
+            if isinstance(exc, SAFETY_ERRORS)
+            else Status.FAILED
+        )
+        fail(exc.stage, str(exc), status)
     except Exception as exc:  # noqa: BLE001 - última linha de defesa
         logger.exception("erro inesperado no produto %s", item)
         fail("unknown", f"{type(exc).__name__}: {exc}", Status.FAILED)
@@ -247,6 +293,14 @@ def run(
             )
             continue
         process_record(record, store, controller)
+        if record.status is Status.NEEDS_REVIEW and record.stage in SAFETY_STOP_STAGES:
+            logger.warning(
+                "execução interrompida por segurança no produto %s (etapa %s): %s",
+                record.product.item_number,
+                record.stage,
+                record.error,
+            )
+            break
 
     report_path = write_report(records, report_directory)
     summary = build_summary(

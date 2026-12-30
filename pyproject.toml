@@ -1,6 +1,6 @@
 [project]
 name = "mentoria-automacao-erp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Automação RPA de cadastro de produtos no Fakturama2 a partir de planilha Excel"
 readme = "README.md"
 authors = [

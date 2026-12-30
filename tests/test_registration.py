@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
 
-from mentoria_automacao_erp.errors import FakturamaError
+from mentoria_automacao_erp.errors import (
+    FakturamaError,
+    UnexpectedDialogError,
+    UserDraftConflictError,
+)
+from mentoria_automacao_erp.fakturama_db import ProductRow
 from mentoria_automacao_erp.models import (
     Product,
     ProductRecord,
@@ -19,32 +25,75 @@ from mentoria_automacao_erp.registration import (
 )
 from mentoria_automacao_erp.state import StateStore
 
+_DEFAULT_IMAGE = b"\xff\xd8\xff"
+
+
+def _row(
+    product: Product,
+    *,
+    image: bytes | None = _DEFAULT_IMAGE,
+    **overrides,
+) -> ProductRow:
+    values = dict(
+        item_number=product.item_number,
+        name=product.name,
+        gtin=product.gtin,
+        description=product.description,
+        cost_price=product.cost,
+        price=product.price,
+        stock=product.stock,
+        category=product.category,
+        supplier=product.supplier,
+        picture_bytes=len(image) if image is not None else None,
+        picture_sha256=(
+            hashlib.sha256(image).hexdigest() if image is not None else None
+        ),
+    )
+    values.update(overrides)
+    return ProductRow(**values)
+
 
 class FakeController:
     def __init__(
         self,
-        exists_sequences: dict[str, list[bool | None]] | None = None,
-        fail_register: dict[str, str] | None = None,
+        rows_sequences: dict[str, list[list[ProductRow] | None]] | None = None,
+        fail_register: dict[str, str | Exception] | None = None,
+        preflight_error: Exception | None = None,
     ) -> None:
-        self.exists_sequences = exists_sequences or {}
+        self.rows_sequences = rows_sequences or {}
         self.fail_register = fail_register or {}
+        self.preflight_error = preflight_error
         self.registered: list[str] = []
+        self.registered_products: dict[str, Product] = {}
         self.ensured = False
+        self.preflight_calls = 0
 
     def ensure_running(self) -> None:
         self.ensured = True
 
-    def product_exists(self, item_number: str) -> bool | None:
-        seq = self.exists_sequences.get(item_number)
+    def preflight(self) -> None:
+        self.preflight_calls += 1
+        if self.preflight_error is not None:
+            raise self.preflight_error
+
+    def product_rows(self, item_number: str) -> list[ProductRow] | None:
+        seq = self.rows_sequences.get(item_number)
         if seq:
             return seq.pop(0)
-        return False
+        product = self.registered_products.get(item_number)
+        if product is not None:
+            return [_row(product)]
+        return []
 
     def register_product(self, record: ProductRecord) -> None:
         item = record.product.item_number
-        if item in self.fail_register:
-            raise FakturamaError("save", self.fail_register[item])
+        failure = self.fail_register.get(item)
+        if isinstance(failure, Exception):
+            raise failure
+        if failure is not None:
+            raise FakturamaError("save", failure)
         self.registered.append(item)
+        self.registered_products[item] = record.product
 
 
 def _products() -> list[Product]:
@@ -91,7 +140,7 @@ def _run(
         for filename in ("a.jpg", "b.jpg"):
             path = tmp_path / filename
             if not path.exists():
-                path.write_bytes(b"\xff\xd8\xff")
+                path.write_bytes(_DEFAULT_IMAGE)
     return run(
         mode,
         single_id=single_id,
@@ -116,27 +165,69 @@ def test_dry_run_marks_missing_images(tmp_path: Path) -> None:
 def test_full_success(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     controller = FakeController(
-        exists_sequences={"1": [False, True], "2": [False, True]}
+        rows_sequences={"1": [[]], "2": [[]]}
     )
     summary, _ = _run(RunMode.FULL, controller, state, tmp_path)
     assert controller.ensured
     assert controller.registered == ["1", "2"]
     assert summary.total_success == 2
     assert state.get_status("1") is Status.SUCCESS
+    assert controller.preflight_calls == 2
 
 
 def test_already_exists_not_registered(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
-    controller = FakeController(exists_sequences={"1": [True], "2": [True]})
+    products = _products()
+    controller = FakeController(
+        rows_sequences={
+            "1": [[_row(products[0])]],
+            "2": [[_row(products[1])]],
+        }
+    )
     summary, _ = _run(RunMode.FULL, controller, state, tmp_path)
     assert controller.registered == []
     assert summary.total_already_exists == 2
 
 
+def test_existing_divergent_goes_to_review(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    products = _products()
+    controller = FakeController(
+        rows_sequences={
+            "1": [[_row(products[0], name="Outro nome")]],
+            "2": [[_row(products[1])]],
+        }
+    )
+    summary, records = _run(RunMode.FULL, controller, state, tmp_path)
+    r1 = next(r for r in records if r.product.item_number == "1")
+    assert r1.status is Status.NEEDS_REVIEW
+    assert r1.stage == "check_exists"
+    assert "diverg" in (r1.error or "")
+    assert "name" in (r1.error or "")
+    assert controller.registered == []
+    assert summary.total_needs_review == 1
+    assert summary.total_already_exists == 1
+
+
+def test_existing_duplicate_rows_go_to_review(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    products = _products()
+    controller = FakeController(
+        rows_sequences={"1": [[_row(products[0]), _row(products[0])]]}
+    )
+    summary, records = _run(
+        RunMode.SINGLE, controller, state, tmp_path, single_id="1"
+    )
+    r1 = records[0]
+    assert r1.status is Status.NEEDS_REVIEW
+    assert "duplicado" in (r1.error or "")
+    assert controller.registered == []
+
+
 def test_unknown_existence_goes_to_review(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     controller = FakeController(
-        exists_sequences={"1": [None], "2": [False, True]}
+        rows_sequences={"1": [None], "2": [[]]}
     )
     summary, _ = _run(RunMode.FULL, controller, state, tmp_path)
     assert summary.total_needs_review == 1
@@ -147,7 +238,7 @@ def test_unknown_existence_goes_to_review(tmp_path: Path) -> None:
 def test_register_failure_records_stage(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     controller = FakeController(
-        exists_sequences={"1": [False], "2": [False, True]},
+        rows_sequences={"1": [[]], "2": [[]]},
         fail_register={"1": "campo obrigatório"},
     )
     summary, records = _run(RunMode.FULL, controller, state, tmp_path)
@@ -162,7 +253,7 @@ def test_register_failure_records_stage(tmp_path: Path) -> None:
 
 def test_save_without_verification_goes_to_review(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
-    controller = FakeController(exists_sequences={"1": [False, False]})
+    controller = FakeController(rows_sequences={"1": [[], []]})
     summary, _ = _run(
         RunMode.SINGLE, controller, state, tmp_path, single_id="1"
     )
@@ -170,11 +261,78 @@ def test_save_without_verification_goes_to_review(tmp_path: Path) -> None:
     assert state.get_status("1") is Status.NEEDS_REVIEW
 
 
+def test_post_save_divergent_goes_to_review(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    products = _products()
+    controller = FakeController(
+        rows_sequences={"1": [[], [_row(products[0], price=999.0)]]}
+    )
+    summary, records = _run(
+        RunMode.SINGLE, controller, state, tmp_path, single_id="1"
+    )
+    r1 = records[0]
+    assert r1.status is Status.NEEDS_REVIEW
+    assert r1.stage == "verify"
+    assert "diverg" in (r1.error or "")
+    assert "price" in (r1.error or "")
+    assert state.get_status("1") is Status.NEEDS_REVIEW
+
+
+def test_post_save_duplicate_goes_to_review(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    products = _products()
+    controller = FakeController(
+        rows_sequences={
+            "1": [[], [_row(products[0]), _row(products[0])]]
+        }
+    )
+    summary, records = _run(
+        RunMode.SINGLE, controller, state, tmp_path, single_id="1"
+    )
+    r1 = records[0]
+    assert r1.status is Status.NEEDS_REVIEW
+    assert "duplicado" in (r1.error or "")
+
+
+def test_preflight_user_draft_aborts_batch(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    controller = FakeController(
+        preflight_error=UserDraftConflictError("rascunho aberto no Fakturama")
+    )
+    summary, records = _run(RunMode.FULL, controller, state, tmp_path)
+    r1, r2 = records
+    assert r1.status is Status.NEEDS_REVIEW
+    assert r1.stage == "drafts"
+    assert r1.attempts == 0
+    assert "rascunho aberto" in (r1.error or "")
+    assert r2.status is Status.PENDING
+    assert controller.registered == []
+    assert controller.preflight_calls == 1
+    assert summary.total_needs_review == 1
+    assert state.get_status("1") is Status.NEEDS_REVIEW
+    assert state.get_status("2") is None
+
+
+def test_unexpected_dialog_aborts_batch(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    controller = FakeController(
+        rows_sequences={"1": [[]], "2": [[]]},
+        fail_register={"1": UnexpectedDialogError("diálogo desconhecido")},
+    )
+    summary, records = _run(RunMode.FULL, controller, state, tmp_path)
+    r1, r2 = records
+    assert r1.status is Status.NEEDS_REVIEW
+    assert r1.stage == "dialog"
+    assert r2.status is Status.PENDING
+    assert controller.registered == []
+    assert summary.total_success == 0
+
+
 def test_resume_skips_success(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     state.mark("1", Status.SUCCESS)
     state.mark("2", Status.PROCESSING)
-    controller = FakeController(exists_sequences={"2": [False, True]})
+    controller = FakeController(rows_sequences={"2": [[]]})
     summary, records = _run(RunMode.RESUME, controller, state, tmp_path)
     r1 = next(r for r in records if r.product.item_number == "1")
     assert r1.status is Status.SUCCESS
@@ -185,7 +343,7 @@ def test_resume_skips_success(tmp_path: Path) -> None:
 def test_interrupted_processing_needs_review(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     state.mark("1", Status.PROCESSING)
-    controller = FakeController(exists_sequences={"1": [False]})
+    controller = FakeController(rows_sequences={"2": [[]]})
     summary, records = _run(RunMode.FULL, controller, state, tmp_path)
     r1 = next(r for r in records if r.product.item_number == "1")
     assert r1.status is Status.NEEDS_REVIEW
@@ -195,7 +353,10 @@ def test_interrupted_processing_needs_review(tmp_path: Path) -> None:
 def test_resume_reconciles_interrupted_via_system(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     state.mark("1", Status.PROCESSING)
-    controller = FakeController(exists_sequences={"1": [True]})
+    products = _products()
+    controller = FakeController(
+        rows_sequences={"1": [[_row(products[0])]]}
+    )
     summary, _ = _run(RunMode.RESUME, controller, state, tmp_path)
     assert summary.total_already_exists == 1
     assert controller.registered == ["2"]
@@ -205,7 +366,7 @@ def test_reprocess_only_failed(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.json")
     state.mark("1", Status.FAILED)
     state.mark("2", Status.SUCCESS)
-    controller = FakeController(exists_sequences={"1": [False, True]})
+    controller = FakeController(rows_sequences={"1": [[]]})
     summary, _ = _run(RunMode.REPROCESS, controller, state, tmp_path)
     assert controller.registered == ["1"]
     assert summary.total_success == 2

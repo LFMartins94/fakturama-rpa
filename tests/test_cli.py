@@ -7,7 +7,13 @@ import pytest
 
 from mentoria_automacao_erp import cli, config
 from mentoria_automacao_erp.excel_reader import SpreadsheetError
-from mentoria_automacao_erp.models import RunMode, RunSummary
+from mentoria_automacao_erp.models import (
+    Product,
+    ProductRecord,
+    RunMode,
+    RunSummary,
+    Status,
+)
 
 
 def make_summary(**overrides) -> RunSummary:
@@ -28,6 +34,47 @@ def make_summary(**overrides) -> RunSummary:
     return RunSummary(**values)
 
 
+def make_record(item: str, status: Status) -> ProductRecord:
+    product = Product(
+        item_number=item,
+        name=f"Produto {item}",
+        category=None,
+        gtin=None,
+        supplier=None,
+        description=None,
+        image_filename=None,
+        price=1.0,
+        cost=None,
+        stock=1.0,
+        source_row=2,
+    )
+    return ProductRecord(product=product, status=status)
+
+
+class FakeController:
+    instances: list["FakeController"] = []
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        FakeController.instances.append(self)
+
+
+def _patch_real_run(
+    monkeypatch: pytest.MonkeyPatch,
+    records: list[ProductRecord],
+    mode: RunMode,
+) -> None:
+    monkeypatch.setattr(
+        "mentoria_automacao_erp.fakturama_controller."
+        "FakturamaDesktopController",
+        FakeController,
+    )
+    monkeypatch.setattr(
+        "mentoria_automacao_erp.registration.run",
+        lambda *a, **k: (make_summary(mode=mode), records),
+    )
+
+
 def test_parser_preserva_modos_cli() -> None:
     parser = cli.build_parser()
     assert parser.parse_args(["--dry-run"]).dry_run is True
@@ -36,6 +83,11 @@ def test_parser_preserva_modos_cli() -> None:
     assert parser.parse_args(["--resume"]).resume is True
     assert parser.parse_args(["--reprocess"]).reprocess is True
     assert parser.parse_args(["--log-level", "DEBUG"]).log_level == "DEBUG"
+    assert parser.parse_args(["--dry-run"]).allow_discard_drafts is False
+    assert (
+        parser.parse_args(["--full", "--allow-discard-drafts"]).allow_discard_drafts
+        is True
+    )
 
 
 def test_resolve_mode() -> None:
@@ -82,15 +134,19 @@ def test_main_cli_dry_run_chama_execute(
 ) -> None:
     monkeypatch.setattr(config, "CONFIG_ERROR", None)
     monkeypatch.setattr(config, "setup_logging", lambda level: None)
-    calls: list[tuple[RunMode, str | None]] = []
+    calls: list[tuple[RunMode, str | None, bool]] = []
 
-    def fake_execute(mode: RunMode, single: str | None) -> int:
-        calls.append((mode, single))
+    def fake_execute(
+        mode: RunMode, single: str | None, **kwargs
+    ) -> int:
+        calls.append((mode, single, kwargs.get("allow_discard_drafts", False)))
         return 0
 
     monkeypatch.setattr(cli, "execute", fake_execute)
     assert cli.main(["--dry-run"]) == 0
-    assert calls == [(RunMode.DRY_RUN, None)]
+    assert calls == [(RunMode.DRY_RUN, None, False)]
+    assert cli.main(["--single", "4", "--allow-discard-drafts"]) == 0
+    assert calls[-1] == (RunMode.SINGLE, "4", True)
 
 
 def test_execute_dry_run_imprime_resumo(
@@ -109,24 +165,115 @@ def test_execute_dry_run_imprime_resumo(
     assert "Resumo da execução" in capsys.readouterr().out
 
 
-def test_execute_falhas_retorna_um(
+def test_execute_dry_run_validacao_retorna_um(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    records = [make_record("1", Status.VALIDATION_ERROR)]
     monkeypatch.setattr(
         "mentoria_automacao_erp.registration.run",
-        lambda *a, **k: (make_summary(total_failed=1), []),
+        lambda *a, **k: (make_summary(total_validation_error=1), records),
     )
     assert cli.execute(RunMode.DRY_RUN, None) == 1
 
 
-def test_execute_revisao_humana_retorna_tres(
+def test_execute_dry_run_imagem_ausente_retorna_um(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    records = [make_record("1", Status.IMAGE_NOT_FOUND)]
     monkeypatch.setattr(
         "mentoria_automacao_erp.registration.run",
-        lambda *a, **k: (make_summary(total_needs_review=1), []),
+        lambda *a, **k: (make_summary(total_image_not_found=1), records),
     )
-    assert cli.execute(RunMode.DRY_RUN, None) == 3
+    assert cli.execute(RunMode.DRY_RUN, None) == 1
+
+
+def test_execute_dry_run_ignora_estado_historico(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        make_record("1", Status.FAILED),
+        make_record("2", Status.NEEDS_REVIEW),
+    ]
+    monkeypatch.setattr(
+        "mentoria_automacao_erp.registration.run",
+        lambda *a, **k: (
+            make_summary(total_failed=1, total_needs_review=1),
+            records,
+        ),
+    )
+    assert cli.execute(RunMode.DRY_RUN, None) == 0
+
+
+def test_execute_full_falha_retorna_um(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_real_run(
+        monkeypatch, [make_record("1", Status.FAILED)], RunMode.FULL
+    )
+    assert cli.execute(RunMode.FULL, None) == 1
+
+
+def test_execute_full_revisao_retorna_tres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_real_run(
+        monkeypatch, [make_record("1", Status.NEEDS_REVIEW)], RunMode.FULL
+    )
+    assert cli.execute(RunMode.FULL, None) == 3
+
+
+def test_execute_precedencia_falha_sobre_revisao(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_real_run(
+        monkeypatch,
+        [
+            make_record("1", Status.NEEDS_REVIEW),
+            make_record("2", Status.FAILED),
+        ],
+        RunMode.FULL,
+    )
+    assert cli.execute(RunMode.FULL, None) == 1
+
+
+def test_execute_single_considera_somente_o_produto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        make_record("1", Status.SUCCESS),
+        make_record("2", Status.NEEDS_REVIEW),
+        make_record("3", Status.FAILED),
+    ]
+    _patch_real_run(monkeypatch, records, RunMode.SINGLE)
+    assert cli.execute(RunMode.SINGLE, "1") == 0
+    assert cli.execute(RunMode.SINGLE, "2") == 3
+    assert cli.execute(RunMode.SINGLE, "3") == 1
+
+
+def test_execute_repassa_opcoes_ao_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeController.instances.clear()
+    _patch_real_run(
+        monkeypatch, [make_record("1", Status.SUCCESS)], RunMode.FULL
+    )
+
+    def confirm(action, details) -> bool:
+        return True
+
+    assert (
+        cli.execute(
+            RunMode.FULL,
+            None,
+            confirm_user_action=confirm,
+            allow_discard_drafts=True,
+        )
+        == 0
+    )
+    assert FakeController.instances
+    instance = FakeController.instances[-1]
+    assert instance.kwargs["confirm_user_action"] is confirm
+    assert instance.kwargs["allow_discard_drafts"] is True
 
 
 def test_execute_planilha_ausente_retorna_dois(

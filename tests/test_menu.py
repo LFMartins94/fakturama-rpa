@@ -118,6 +118,62 @@ def test_menu_eof_encerra() -> None:
     assert any("Encerrando" in line for line in output)
 
 
+def test_ask_confirmation_aceita_sim_e_nega_padrao() -> None:
+    output: list[str] = []
+    assert menu.ask_confirmation(
+        make_input(["s"]), output.append, "discard_drafts", ("*New product",)
+    ) is True
+    assert menu.ask_confirmation(
+        make_input(["sim"]), output.append, "discard_drafts", ("*New product",)
+    ) is True
+    assert menu.ask_confirmation(
+        make_input(["n"]), output.append, "discard_drafts", ("*New product",)
+    ) is False
+    assert menu.ask_confirmation(
+        make_input([""]), output.append, "dialog", ("Aviso", "OK")
+    ) is False
+    assert menu.ask_confirmation(
+        make_input([]), output.append, "dialog", ("Aviso", "OK")
+    ) is False
+    joined = "\n".join(output)
+    assert "rascunho" in joined.casefold()
+    assert "Diálogo inesperado" in joined
+    assert "Aviso" in joined
+
+
+def test_menu_padrao_liga_confirmacao_interativa_a_execute(
+    monkeypatch,
+) -> None:
+    from mentoria_automacao_erp import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_execute(
+        mode, single, *, confirm_user_action=None, allow_discard_drafts=False
+    ):
+        captured["mode"] = mode
+        captured["single"] = single
+        captured["allow"] = allow_discard_drafts
+        assert confirm_user_action is not None
+        captured["result"] = confirm_user_action("discard_drafts", ["*Teste"])
+        return 0
+
+    monkeypatch.setattr(cli, "execute", fake_execute)
+    output: list[str] = []
+    code = menu.run_menu(
+        input_fn=make_input(["2", "7", "s"]),
+        print_fn=output.append,
+    )
+    assert code == 0
+    assert captured == {
+        "mode": RunMode.SINGLE,
+        "single": "7",
+        "allow": False,
+        "result": True,
+    }
+    assert any("*Teste" in line for line in output)
+
+
 def test_show_results_sem_estado(tmp_path: Path) -> None:
     output: list[str] = []
     menu.show_results(

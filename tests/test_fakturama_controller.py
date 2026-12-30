@@ -7,6 +7,10 @@ from pathlib import Path
 import pytest
 
 from mentoria_automacao_erp import fakturama_controller, fakturama_db
+from mentoria_automacao_erp.errors import (
+    UnexpectedDialogError,
+    UserDraftConflictError,
+)
 from mentoria_automacao_erp.fakturama_controller import (
     FakturamaDesktopController,
     best_edit_for_label,
@@ -158,26 +162,242 @@ def test_best_edit_for_label_real_fakturama_coords() -> None:
     assert best_edit_for_label(label_cost, edits) == 4
 
 
-def test_product_exists_true_false_and_strip(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        fakturama_db, "product_numbers", lambda _dir: {"2", "10"}
+def _row(item: str = "2") -> fakturama_db.ProductRow:
+    return fakturama_db.ProductRow(
+        item_number=item,
+        name="Produto",
+        gtin=None,
+        description="d",
+        cost_price=None,
+        price=None,
+        stock=None,
+        category=None,
+        supplier=None,
+        picture_bytes=None,
     )
-    controller = FakturamaDesktopController(db_dir=tmp_path)
-    assert controller.product_exists("2") is True
-    assert controller.product_exists(" 2 ") is True
-    assert controller.product_exists("3") is False
 
 
-def test_product_exists_indeterminado(
+def test_product_rows_retorna_lista_ou_vazia(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    row = _row()
     monkeypatch.setattr(
-        fakturama_db, "product_numbers", lambda _dir: None
+        fakturama_db, "product_rows", lambda _dir: {"2": [row]}
     )
     controller = FakturamaDesktopController(db_dir=tmp_path)
-    assert controller.product_exists("2") is None
+    assert controller.product_rows("2") == [row]
+    assert controller.product_rows(" 2 ") == [row]
+    assert controller.product_rows("3") == []
+
+
+def test_product_rows_indeterminado(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fakturama_db, "product_rows", lambda _dir: None)
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    assert controller.product_rows("2") is None
+
+
+class _FakeTab:
+    def __init__(self, title: str) -> None:
+        self.title = title
+        self.clicks = 0
+
+    def window_text(self) -> str:
+        return self.title
+
+    def click_input(self) -> None:
+        self.clicks += 1
+
+
+def _setup_draft_close(
+    controller: FakturamaDesktopController,
+    tabs: list[_FakeTab],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(controller, "_draft_tabs", lambda: list(tabs))
+    monkeypatch.setattr(
+        controller, "_drain_existing_dialogs", lambda stage, context: None
+    )
+    monkeypatch.setattr(controller, "_trigger_menu", lambda main, path, stage: None)
+    monkeypatch.setattr(controller, "_main", lambda: object())
+
+    def wait(before: int, stage: str) -> bool:
+        if len(tabs) >= before and tabs:
+            tabs.pop(0)
+        return len(tabs) < before
+
+    monkeypatch.setattr(controller, "_wait_draft_tabs_reduced", wait)
+
+
+def test_discard_drafts_usuario_sem_confirmacao_para(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    tabs = [_FakeTab("*Mouse")]
+    _setup_draft_close(controller, tabs, monkeypatch)
+    with pytest.raises(UserDraftConflictError, match=r"\*Mouse"):
+        controller.discard_drafts(stage="drafts")
+    assert all(tab.clicks == 0 for tab in tabs)
+    assert len(tabs) == 1
+
+
+def test_discard_drafts_usuario_confirmado_fecha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    controller = FakturamaDesktopController(
+        db_dir=tmp_path,
+        confirm_user_action=lambda action, details: (
+            calls.append((action, tuple(details))) or True
+        ),
+    )
+    tabs = [_FakeTab("*Mouse")]
+    _setup_draft_close(controller, tabs, monkeypatch)
+    assert controller.discard_drafts(stage="drafts") == 1
+    assert calls == [("discard_drafts", ("*Mouse",))]
+    assert tabs == []
+
+
+def test_discard_drafts_allow_flag_dispensa_confirmacao(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(action: str, details) -> bool:
+        raise AssertionError("não deveria pedir confirmação")
+
+    controller = FakturamaDesktopController(
+        db_dir=tmp_path,
+        confirm_user_action=forbidden,
+        allow_discard_drafts=True,
+    )
+    tabs = [_FakeTab("*Mouse")]
+    _setup_draft_close(controller, tabs, monkeypatch)
+    assert controller.discard_drafts(stage="drafts") == 1
+    assert tabs == []
+
+
+def test_discard_drafts_proprio_robo_fecha_sem_confirmar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(action: str, details) -> bool:
+        raise AssertionError("não deveria pedir confirmação")
+
+    controller = FakturamaDesktopController(
+        db_dir=tmp_path, confirm_user_action=forbidden
+    )
+    controller._robot_draft_open = True
+    tabs = [_FakeTab("*New product")]
+    _setup_draft_close(controller, tabs, monkeypatch)
+    assert controller.discard_drafts(stage="open_editor") == 1
+    assert controller._robot_draft_open is False
+
+
+def test_preflight_sem_janela_nao_faz_nada(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(controller, "_find_main_hwnd", lambda: None)
+    monkeypatch.setattr(
+        controller, "discard_drafts", lambda stage="cleanup": calls.append(stage)
+    )
+    controller.preflight()
+    assert calls == []
+
+
+def test_preflight_com_janela_chama_discard_drafts_stage_drafts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(controller, "_find_main_hwnd", lambda: 99)
+    monkeypatch.setattr(
+        controller, "discard_drafts", lambda stage="cleanup": calls.append(stage)
+    )
+    controller.preflight()
+    assert calls == ["drafts"]
+
+
+class _FakeButton:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.clicks = 0
+
+    def is_visible(self) -> bool:
+        return True
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def window_text(self) -> str:
+        return self.text
+
+    def click(self) -> None:
+        self.clicks += 1
+
+
+class _FakeDialog:
+    def __init__(self, title: str, buttons: list[_FakeButton]) -> None:
+        self.title = title
+        self.buttons = buttons
+
+    def window_text(self) -> str:
+        return self.title
+
+    def descendants(self, class_name: str | None = None):
+        if class_name == "Button":
+            return self.buttons
+        return []
+
+
+def test_handle_dialog_desconhecido_sem_confirmacao_para_sem_clicar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buttons = [_FakeButton("Cancel"), _FakeButton("OK")]
+    dialog = _FakeDialog("Pergunta inesperada", buttons)
+    monkeypatch.setattr(
+        fakturama_controller, "HwndWrapper", lambda hwnd: dialog
+    )
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    with pytest.raises(UnexpectedDialogError, match="Pergunta inesperada"):
+        controller._handle_dialog(1, stage="save", context="save")
+    assert all(button.clicks == 0 for button in buttons)
+
+
+def test_handle_dialog_desconhecido_confirmado_clica_afirmativo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buttons = [_FakeButton("Cancel"), _FakeButton("OK")]
+    dialog = _FakeDialog("Pergunta inesperada", buttons)
+    monkeypatch.setattr(
+        fakturama_controller, "HwndWrapper", lambda hwnd: dialog
+    )
+    monkeypatch.setattr(fakturama_controller.time, "sleep", lambda _s: None)
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    controller = FakturamaDesktopController(
+        db_dir=tmp_path,
+        confirm_user_action=lambda action, details: (
+            calls.append((action, tuple(details))) or True
+        ),
+    )
+    assert controller._handle_dialog(1, stage="save", context="save") == (
+        "Pergunta inesperada"
+    )
+    assert calls == [("dialog", ("Pergunta inesperada", "Cancel, OK"))]
+    assert buttons[0].clicks == 0
+    assert buttons[1].clicks == 1
+
+
+def test_handle_dialog_save_parts_sem_autorizacao_para(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dialog = _FakeDialog("Save Parts", [])
+    monkeypatch.setattr(
+        fakturama_controller, "HwndWrapper", lambda hwnd: dialog
+    )
+    controller = FakturamaDesktopController(db_dir=tmp_path)
+    with pytest.raises(UnexpectedDialogError, match="Save Parts"):
+        controller._handle_dialog(1, stage="cleanup", context="discard")
 
 
 class _FakeEdit:

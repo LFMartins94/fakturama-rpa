@@ -1,12 +1,22 @@
 """Controlador desktop do Fakturama2 via pywinauto (E3/E4).
 
 Responsável por abrir o editor de produto, preencher campos, anexar
-imagem, salvar e descartar rascunhos, além de expor a pré-checagem de
-existência via banco HSQLDB (leitura somente-leitura).
+imagem, salvar e descartar rascunhos, além de expor a leitura de
+existência/reconciliação via banco HSQLDB (somente-leitura).
+
+Regras de segurança:
+- apenas rascunhos abertos por esta execução (robot) são descartados
+  sem confirmação; rascunhos de terceiros disparam
+  ``UserDraftConflictError`` salvo autorização explícita
+  (``allow_discard_drafts`` ou callback ``confirm_user_action``);
+- diálogos conhecidos (``Save Parts``) são tratados conforme o contexto;
+  qualquer outro diálogo só é confirmado com autorização explícita e,
+  sem ela, dispara ``UnexpectedDialogError`` antes de qualquer clique.
 
 Cada etapa levanta ``FakturamaError`` com o ``stage`` correspondente
-(``window``, ``open_editor``, ``fill``, ``image``, ``save``, ``cleanup``)
-para que ``registration.process_record`` registre o estado correto.
+(``window``, ``drafts``, ``dialog``, ``open_editor``, ``fill``, ``image``,
+``save``, ``cleanup``) para que ``registration.process_record`` registre
+o estado correto.
 """
 
 from __future__ import annotations
@@ -15,8 +25,8 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Sequence
 
 import win32con
 import win32gui
@@ -36,8 +46,16 @@ from .config import (
     TIMEOUT_SAVE_S,
     TIMEOUT_WINDOW_S,
 )
-from .errors import FakturamaError, WindowNotFoundError
+from .errors import (
+    FakturamaError,
+    UnexpectedDialogError,
+    UserDraftConflictError,
+    WindowNotFoundError,
+)
+from .fakturama_db import ProductRow
 from .models import Product, ProductRecord
+
+ConfirmCallback = Callable[[str, Sequence[str]], bool]
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +187,15 @@ class FakturamaDesktopController:
         self,
         exe_path: Path = FAKTURAMA_EXE,
         db_dir: Path = FAKTURAMA_DB_DIR,
+        confirm_user_action: ConfirmCallback | None = None,
+        allow_discard_drafts: bool = False,
     ) -> None:
         self.exe_path = Path(exe_path)
         self.db_dir = Path(db_dir)
+        self._confirm_user_action = confirm_user_action
+        self.allow_discard_drafts = allow_discard_drafts
+        self._robot_draft_open = False
+        self._authorized_user_discard = False
         self._main_wrapper: HwndWrapper | None = None
         self._uia_app: Application | None = None
         self._uia_pid: int | None = None
@@ -197,11 +221,22 @@ class FakturamaDesktopController:
             f"janela do Fakturama não apareceu em {TIMEOUT_WINDOW_S:.0f}s"
         )
 
-    def product_exists(self, item_number: str) -> bool | None:
-        numbers = fakturama_db.product_numbers(self.db_dir)
-        if numbers is None:
+    def preflight(self) -> None:
+        """Garante que não há rascunhos de terceiros ou diálogos pendentes.
+
+        Rascunho aberto pelo próprio robô é descartado; rascunho de
+        terceiros exige autorização (``--allow-discard-drafts`` ou
+        confirmação interativa) ou levanta ``UserDraftConflictError``.
+        """
+        if self._find_main_hwnd() is None:
+            return
+        self.discard_drafts(stage="drafts")
+
+    def product_rows(self, item_number: str) -> list[ProductRow] | None:
+        rows_by_item = fakturama_db.product_rows(self.db_dir)
+        if rows_by_item is None:
             return None
-        return item_number.strip() in numbers
+        return rows_by_item.get(item_number.strip(), [])
 
     def probe_window(self) -> str | None:
         """Retorna o título da janela via UIA, ou None se não estiver aberta."""
@@ -229,6 +264,7 @@ class FakturamaDesktopController:
             numbers = fakturama_db.product_numbers(self.db_dir)
             if numbers is not None and item.strip() in numbers:
                 logger.info("produto %s: confirmado no banco", item)
+                self._robot_draft_open = False
                 return
             time.sleep(0.4)
         logger.warning(
@@ -246,6 +282,7 @@ class FakturamaDesktopController:
             raise FakturamaError(
                 "open_editor", "editor de produto não abriu (campo Item Number)"
             )
+        self._robot_draft_open = True
         for _attempt in range(2):
             current = self._read_field_text("Item Number", "open_editor")
             if not current.strip():
@@ -261,6 +298,7 @@ class FakturamaDesktopController:
                 raise FakturamaError(
                     "open_editor", "editor de produto não abriu (campo Item Number)"
                 )
+            self._robot_draft_open = True
         raise FakturamaError(
             "open_editor",
             "Item Number permanece preenchido após reabrir o editor",
@@ -404,36 +442,75 @@ class FakturamaDesktopController:
             time.sleep(_DIALOG_POLL_S)
         raise FakturamaError("save", "diálogo não tratado durante o save")
 
-    def discard_drafts(self, stage: str = "cleanup") -> int:
-        closed = 0
-        while True:
-            before = len(self._draft_tabs())
-            self._drain_existing_dialogs(stage, "discard")
-            tabs = self._draft_tabs()
-            if len(tabs) < before:
-                closed += before - len(tabs)
-            if not tabs:
-                return closed
-            tab = tabs[0]
+    def _confirm(self, action: str, details: Sequence[str]) -> bool:
+        if action == "discard_drafts" and self.allow_discard_drafts:
+            return True
+        if self._confirm_user_action is None:
+            return False
+        try:
+            return bool(self._confirm_user_action(action, tuple(details)))
+        except Exception:  # noqa: BLE001 - confirmação que falha = negada
+            logger.warning(
+                "falha ao obter confirmação interativa; assumindo 'não'",
+                exc_info=True,
+            )
+            return False
+
+    def _tab_titles(self, tabs: Sequence, stage: str) -> list[str]:
+        titles: list[str] = []
+        for tab in tabs:
             try:
-                title = tab.window_text().strip()
+                titles.append(tab.window_text().strip())
             except Exception as exc:  # noqa: BLE001
                 raise FakturamaError(
                     stage, f"aba de rascunho ilegível: {exc}"
                 ) from exc
-            try:
-                tab.click_input()
-            except Exception as exc:  # noqa: BLE001
-                raise FakturamaError(
-                    stage, f"falha ao focar aba {title!r}: {exc}"
-                ) from exc
-            time.sleep(0.3)
-            self._trigger_menu(self._main(), "File->Close", stage=stage)
-            if not self._wait_draft_tabs_reduced(len(tabs), stage):
-                raise FakturamaError(
-                    stage, f"aba {title!r} não fechou (diálogo pendente?)"
-                )
-            closed += 1
+        return titles
+
+    def discard_drafts(self, stage: str = "cleanup") -> int:
+        closed = 0
+        try:
+            while True:
+                tabs = self._draft_tabs()
+                if not tabs:
+                    self._drain_existing_dialogs(stage, "discard")
+                    self._robot_draft_open = False
+                    return closed
+                titles = self._tab_titles(tabs, stage)
+                owned = self._robot_draft_open and len(tabs) == 1
+                if owned:
+                    self._authorized_user_discard = False
+                elif not self._authorized_user_discard:
+                    if not self._confirm("discard_drafts", titles):
+                        raise UserDraftConflictError(
+                            "rascunho(s) aberto(s) no Fakturama não pertencem a "
+                            f"esta execução: {', '.join(repr(t) for t in titles)}. "
+                            "Feche-os manualmente, use --allow-discard-drafts ou "
+                            "confirme o descarte no menu."
+                        )
+                    self._authorized_user_discard = True
+                self._drain_existing_dialogs(stage, "discard")
+                current = self._draft_tabs()
+                if len(current) != len(tabs):
+                    continue
+                title = titles[0]
+                try:
+                    current[0].click_input()
+                except Exception as exc:  # noqa: BLE001
+                    raise FakturamaError(
+                        stage, f"falha ao focar aba {title!r}: {exc}"
+                    ) from exc
+                time.sleep(0.3)
+                self._trigger_menu(self._main(), "File->Close", stage=stage)
+                if not self._wait_draft_tabs_reduced(len(current), stage):
+                    raise FakturamaError(
+                        stage, f"aba {title!r} não fechou (diálogo pendente?)"
+                    )
+                if owned:
+                    self._robot_draft_open = False
+                closed += 1
+        finally:
+            self._authorized_user_discard = False
 
     # -------------------------------------------------------------- privado
 
@@ -830,6 +907,20 @@ class FakturamaDesktopController:
                 return hwnd
         return None
 
+    def _dialog_button_texts(self, dialog: HwndWrapper) -> list[str]:
+        texts: list[str] = []
+        try:
+            buttons = dialog.descendants(class_name="Button")
+        except Exception:  # noqa: BLE001
+            return texts
+        for button in buttons:
+            try:
+                if button.is_visible() and button.is_enabled():
+                    texts.append(button.window_text())
+            except Exception:  # noqa: BLE001
+                continue
+        return texts
+
     def _handle_dialog(self, hwnd: int, stage: str, context: str) -> str:
         dialog = HwndWrapper(hwnd)
         try:
@@ -837,19 +928,31 @@ class FakturamaDesktopController:
         except Exception as exc:  # noqa: BLE001
             raise FakturamaError(stage, f"diálogo ilegível: {exc}") from exc
         if "save parts" in title.casefold():
-            self._handle_save_parts(dialog, stage, keep=(context == "save"))
+            if context == "save":
+                self._handle_save_parts(dialog, stage, keep=True)
+            elif context == "discard" and (
+                self._robot_draft_open or self._authorized_user_discard
+            ):
+                self._handle_save_parts(dialog, stage, keep=False)
+            else:
+                raise UnexpectedDialogError(
+                    "diálogo 'Save Parts' fora do contexto autorizado "
+                    f"({context}): {title!r}"
+                )
         else:
+            buttons = self._dialog_button_texts(dialog)
+            if not self._confirm(
+                "dialog", (title, ", ".join(buttons) or "(sem botões)")
+            ):
+                raise UnexpectedDialogError(
+                    f"diálogo desconhecido durante {context!r}: {title!r} "
+                    f"(botões: {buttons})"
+                )
             choice = self._click_affirmative(dialog)
             if choice is None:
-                buttons = [
-                    button.window_text()
-                    for button in dialog.descendants(class_name="Button")
-                    if button.is_visible() and button.is_enabled()
-                ]
-                raise FakturamaError(
-                    stage,
-                    f"diálogo sem botão afirmativo: {title!r} "
-                    f"(botões: {buttons})",
+                raise UnexpectedDialogError(
+                    f"diálogo sem botão afirmativo durante {context!r}: "
+                    f"{title!r} (botões: {buttons})"
                 )
             logger.info("diálogo confirmado: %r via %r", title, choice)
         time.sleep(_DIALOG_POLL_S)

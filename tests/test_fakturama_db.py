@@ -218,9 +218,9 @@ def test_product_records_campos_completos(tmp_path: Path) -> None:
         + INSERT_FULL_PRODUCT
         + "\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    row = records["2"]
+    row = records["2"][0]
     assert row.item_number == "2"
     assert row.name == "Câmera"
     assert row.gtin == "6620916"
@@ -243,15 +243,15 @@ def test_product_records_deletado_excluido(tmp_path: Path) -> None:
         + insert_product(2, "3", deleted="TRUE")
         + "\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
     assert set(records) == {"2"}
-    assert records["2"].name == "Produto"
-    assert records["2"].picture_bytes is None
+    assert records["2"][0].name == "Produto"
+    assert records["2"][0].picture_bytes is None
 
 
 def test_product_records_indeterminado(tmp_path: Path) -> None:
-    assert fakturama_db.product_records(tmp_path / "nao-existe") is None
+    assert fakturama_db.product_rows(tmp_path / "nao-existe") is None
 
 
 def test_product_records_update_e_delete_no_log(tmp_path: Path) -> None:
@@ -266,10 +266,10 @@ def test_product_records_update_e_delete_no_log(tmp_path: Path) -> None:
         log='UPDATE "FKT_PRODUCT" SET "NAME"=\'Câmera Pro\' WHERE "ID"=1\n'
         'DELETE FROM "FKT_PRODUCT" WHERE "ID"=2\n',
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
     assert set(records) == {"2"}
-    assert records["2"].name == "Câmera Pro"
+    assert records["2"][0].name == "Câmera Pro"
 
 
 def test_product_records_categoria_deletada(tmp_path: Path) -> None:
@@ -283,9 +283,9 @@ def test_product_records_categoria_deletada(tmp_path: Path) -> None:
         + INSERT_FULL_PRODUCT
         + "\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    assert records["2"].category is None
+    assert records["2"][0].category is None
 
 
 def test_product_records_sem_categoria(tmp_path: Path) -> None:
@@ -296,9 +296,9 @@ def test_product_records_sem_categoria(tmp_path: Path) -> None:
         + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
         "'d',NULL,'2','P',NULL,NULL,NULL,NULL,NULL)\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    assert records["2"].category is None
+    assert records["2"][0].category is None
 
 
 def test_product_records_erro_em_categoria_nao_derruba_leitura(
@@ -314,10 +314,10 @@ def test_product_records_erro_em_categoria_nao_derruba_leitura(
         + INSERT_FULL_PRODUCT
         + "\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    assert records["2"].name == "Câmera"
-    assert records["2"].category is None
+    assert records["2"][0].name == "Câmera"
+    assert records["2"][0].category is None
 
 
 def test_nome_com_escape_unicode_hsqldb(tmp_path: Path) -> None:
@@ -328,9 +328,9 @@ def test_nome_com_escape_unicode_hsqldb(tmp_path: Path) -> None:
         + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
         "'d',NULL,'2','C\\u00e2mera',NULL,0.0,0.0,NULL,NULL)\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    assert records["2"].name == "Câmera"
+    assert records["2"][0].name == "Câmera"
 
 
 def test_product_refs_lob_resolvidos(tmp_path: Path) -> None:
@@ -343,9 +343,9 @@ def test_product_refs_lob_resolvidos(tmp_path: Path) -> None:
         + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
         "'6',NULL,'2','Câmera','7',0.0,0.0,NULL,NULL)\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    row = records["2"]
+    row = records["2"][0]
     assert row.description is None
     assert row.description_chars == 25
     assert row.picture_bytes == 24710
@@ -362,9 +362,9 @@ def test_lob_ids_delete_e_reinsert_no_log(tmp_path: Path) -> None:
         log="DELETE FROM LOB_IDS WHERE LOB_ID=6\n"
         "INSERT INTO LOB_IDS VALUES(6,25,0,40)\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    assert records["2"].description_chars == 25
+    assert records["2"][0].description_chars == 25
 
 
 def test_product_refs_lob_sem_metadados(tmp_path: Path) -> None:
@@ -375,22 +375,137 @@ def test_product_refs_lob_sem_metadados(tmp_path: Path) -> None:
         + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
         "'6',NULL,'2','Câmera','7',0.0,0.0,NULL,NULL)\n",
     )
-    records = fakturama_db.product_records(directory)
+    records = fakturama_db.product_rows(directory)
     assert records is not None
-    row = records["2"]
-    assert row.description == "6"
+    row = records["2"][0]
+    assert row.description is None
+    assert row.description_text is None
     assert row.description_chars is None
     assert row.picture_bytes is None
+    assert row.picture_sha256 is None
 
 
-def test_lobs_contain_text(tmp_path: Path) -> None:
-    directory = tmp_path / "Database"
-    directory.mkdir()
+def _lob_blocks(*payloads: bytes) -> bytes:
+    return b"".join(
+        payload.ljust(fakturama_db.LOB_BLOCK_SIZE, b"\x00") for payload in payloads
+    )
+
+
+def test_product_rows_extrai_clob_e_blob_do_lobs(tmp_path: Path) -> None:
+    import hashlib
+
+    description = "Câmera 1080p"
+    picture = b"\x89PNG\r\n\x1a\n"
+    lobs = _lob_blocks(
+        b"\x00" + description.encode("utf-16-le"),
+        picture,
+    )
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + f"INSERT INTO LOB_IDS VALUES(6,{len(description)},1,40)\n"
+        + f"INSERT INTO LOB_IDS VALUES(7,{len(picture)},1,30)\n"
+        + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
+        "'6',NULL,'2','Câmera','7',0.0,0.0,NULL,NULL)\n",
+    )
+    (directory / "Database.lobs").write_bytes(lobs)
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    row = rows["2"][0]
+    assert row.description is None
+    assert row.description_chars == len(description)
+    assert row.description_text == description
+    assert row.picture_bytes == len(picture)
+    assert row.picture_sha256 == hashlib.sha256(picture).hexdigest()
+
+
+def test_product_rows_lobs_inconsistente_indeterminado(tmp_path: Path) -> None:
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + "INSERT INTO LOB_IDS VALUES(6,11,1,40)\n"
+        + "INSERT INTO LOB_IDS VALUES(7,4,1,30)\n"
+        + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
+        "'6',NULL,'2','Câmera','7',0.0,0.0,NULL,NULL)\n",
+    )
+    (directory / "Database.lobs").write_bytes(b"curto")
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    row = rows["2"][0]
+    assert row.description_chars == 11
+    assert row.description_text is None
+    assert row.picture_bytes == 4
+    assert row.picture_sha256 is None
+
+
+def test_product_rows_sem_kind_indeterminado(tmp_path: Path) -> None:
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + "INSERT INTO LOB_IDS VALUES(6,11,1)\n"
+        + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
+        "'6',NULL,'2','Câmera',NULL,0.0,0.0,NULL,NULL)\n",
+    )
     (directory / "Database.lobs").write_bytes(
-        "Câmera 1080p".encode("utf-16-le")
+        _lob_blocks(b"\x00" + "Câmera teste".encode("utf-16-le"))
     )
-    assert fakturama_db.lobs_contain_text("Câmera 1080p", directory) is True
-    assert fakturama_db.lobs_contain_text("inexistente", directory) is False
-    assert (
-        fakturama_db.lobs_contain_text("x", tmp_path / "outro") is None
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    row = rows["2"][0]
+    assert row.description_chars == 11
+    assert row.description_text is None
+
+
+def test_product_rows_preserva_duplicados(tmp_path: Path) -> None:
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + insert_product(1, "2", name="Primeiro")
+        + "\n"
+        + insert_product(2, "2", name="Segundo")
+        + "\n",
     )
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    assert [row.name for row in rows["2"]] == ["Primeiro", "Segundo"]
+
+
+def test_product_rows_update_lob_ids_invalida_conteudo(tmp_path: Path) -> None:
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + "INSERT INTO LOB_IDS VALUES(6,11,1,40)\n"
+        + 'INSERT INTO "FKT_PRODUCT" VALUES(1,NULL,NULL,NULL,FALSE,'
+        "'6',NULL,'2','Câmera',NULL,0.0,0.0,NULL,NULL)\n",
+        log='UPDATE LOB_IDS SET "SIZE"=5 WHERE "LOB_ID"=6\n',
+    )
+    (directory / "Database.lobs").write_bytes(
+        _lob_blocks(b"\x00" + "Câmera teste".encode("utf-16-le"))
+    )
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    row = rows["2"][0]
+    assert row.description_chars is None
+    assert row.description_text is None
+
+
+def test_product_rows_picture_inline_tem_sha256(tmp_path: Path) -> None:
+    import hashlib
+
+    directory = write_db(
+        tmp_path,
+        script=CREATE_PRODUCT
+        + "\n"
+        + INSERT_FULL_PRODUCT
+        + "\n",
+    )
+    rows = fakturama_db.product_rows(directory)
+    assert rows is not None
+    row = rows["2"][0]
+    assert row.picture_bytes == 4
+    assert row.picture_sha256 == hashlib.sha256(b"\x89PNG").hexdigest()

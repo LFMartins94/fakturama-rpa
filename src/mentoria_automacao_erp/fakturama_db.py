@@ -8,18 +8,28 @@ O Fakturama usa HSQLDB 2.x com dois arquivos relevantes em
 
 Este módulo faz o replay determinístico desses arquivos para responder
 **se um produto já existe** (por ``ITEMNUMBER``, ignorando registros com
-``DELETED = TRUE``).
+``DELETED = TRUE``) e, quando possível, reconstruir o conteúdo dos
+campos grandes (descrição em CLOB e imagem em BLOB) a partir de
+``Database.lobs``.
 
-Política de falha: qualquer erro de leitura, encoding ou parsing
-resulta em ``None`` (indeterminado). O chamador (controller) traduz
-``None`` em ``NEEDS_REVIEW`` — nunca em "não existe", evitando
-duplicidades por falso-negativo.
+Layout do ``Database.lobs`` (HSQLDB, validado no banco real): um bloco
+por LOB, blocos de 32768 bytes alocados sequencialmente na ordem
+crescente de ``LOB_IDS.ID``; ``kind = 30`` é BLOB (bytes em
+``bloco * 32768``) e ``kind = 40`` é CLOB UTF-16LE (``size`` em
+caracteres, dados em ``bloco * 32768 + 1``).
+
+Política de falha: qualquer erro de leitura, encoding, parsing ou
+inconsistência do layout resulta em ``None`` (indeterminado) para o
+total ou para o campo afetado. O chamador traduz ``None`` em
+``NEEDS_REVIEW``/``FAIL`` — nunca em "não existe" ou "igual", evitando
+duplicidades e falsos positivos.
 
 Nada é escrito; os arquivos são abertos somente para leitura.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass
@@ -73,9 +83,15 @@ class ProductRow:
     supplier: str | None
     picture_bytes: int | None
     description_chars: int | None = None
+    description_text: str | None = None
+    picture_sha256: str | None = None
 
 
 _HEX_BLOB = re.compile(r"^x'([0-9a-fA-F]*)'$")
+
+LOB_BLOCK_SIZE = 32768
+LOB_KIND_BLOB = 30
+LOB_KIND_CLOB = 40
 
 
 def _to_float(raw: str | None) -> float | None:
@@ -87,14 +103,26 @@ def _to_float(raw: str | None) -> float | None:
         return None
 
 
-def _blob_size(raw: str | None) -> int | None:
-    """Tamanho em bytes de um literal BLOB do HSQLDB (``x'..'``) ou None."""
+def _blob_bytes(raw: str | None) -> bytes | None:
+    """Bytes de um literal BLOB do HSQLDB (``x'..'``) ou None."""
     if raw is None:
         return None
     match = _HEX_BLOB.match(raw)
     if match is None:
         return None
-    return len(match.group(1)) // 2
+    hex_digits = match.group(1)
+    if len(hex_digits) % 2 != 0:
+        return None
+    try:
+        return bytes.fromhex(hex_digits)
+    except ValueError:
+        return None
+
+
+def _blob_size(raw: str | None) -> int | None:
+    """Tamanho em bytes de um literal BLOB do HSQLDB (``x'..'``) ou None."""
+    data = _blob_bytes(raw)
+    return len(data) if data is not None else None
 
 
 def _is_true(raw: str | None) -> bool:
@@ -332,7 +360,7 @@ class _ReplayState:
         self.records: dict[str, dict[str, str | None]] = {}
         self.category_columns: list[str] = []
         self.categories: dict[str, dict[str, str | None]] = {}
-        self.lob_lengths: dict[str, int] = {}
+        self.lob_meta: dict[str, tuple[int, int | None]] = {}
 
 
 def _apply_update(statement: str, state: _ReplayState) -> None:
@@ -420,6 +448,8 @@ def _apply_statement(statement: str, state: _ReplayState) -> list[str]:
             state.records.clear()
         if _CATEGORY_TABLE in upper:
             state.categories.clear()
+        if "LOB_IDS" in upper:
+            state.lob_meta.clear()
         return state.product_columns
 
     insert = _INSERT.match(statement)
@@ -452,10 +482,14 @@ def _apply_statement(statement: str, state: _ReplayState) -> list[str]:
             values = _parse_values(statement, insert)
             if len(values) >= 2 and values[0] and values[1]:
                 try:
-                    state.lob_lengths[values[0]] = int(values[1])
+                    size = int(values[1])
+                    kind: int | None = None
+                    if len(values) >= 4 and values[3] is not None:
+                        kind = int(values[3])
+                    state.lob_meta[values[0]] = (size, kind)
                 except ValueError:
                     logger.debug(
-                        "LOB_IDS com comprimento não numérico: %s", values[:2]
+                        "LOB_IDS com valor não numérico: %s", values[:4]
                     )
             return state.product_columns
 
@@ -470,6 +504,9 @@ def _apply_statement(statement: str, state: _ReplayState) -> list[str]:
                 _apply_update(statement, state)
             except ParseError as exc:
                 logger.warning("UPDATE de categoria ignorado: %s", exc)
+            return state.product_columns
+        if table == "LOB_IDS":
+            state.lob_meta.clear()
             return state.product_columns
 
     delete = _DELETE.match(statement)
@@ -501,9 +538,9 @@ def _apply_statement(statement: str, state: _ReplayState) -> list[str]:
         if table == "LOB_IDS":
             match = _WHERE_LOB_ID.search(statement)
             if match:
-                state.lob_lengths.pop(match.group(1), None)
+                state.lob_meta.pop(match.group(1), None)
             else:
-                state.lob_lengths.clear()
+                state.lob_meta.clear()
             return state.product_columns
 
     return state.product_columns
@@ -555,13 +592,119 @@ def product_numbers(db_dir: Path | None = None) -> set[str] | None:
     }
 
 
-def product_records(db_dir: Path | None = None) -> dict[str, ProductRow] | None:
-    """Mapa ``ITEMNUMBER`` -> :class:`ProductRow` (produtos não deletados).
+def _lob_locations(
+    lob_meta: dict[str, tuple[int, int | None]],
+) -> tuple[dict[str, tuple[int, int]], int] | None:
+    """Calcula ``(offset, bytes)`` de cada LOB e o total de blocos.
 
-    ``None`` indica leitura indeterminada (mesma política de falha de
-    :func:`product_numbers`). Campos ausentes no banco vêm como ``None``.
+    Retorna ``None`` quando os metadados estão incompletos ou fora do
+    layout conhecido (fail-safe: nenhum conteúdo é extraído).
     """
-    paths = _load_paths(db_dir)
+    if not lob_meta:
+        return ({}, 0)
+    try:
+        ids = sorted(lob_meta, key=int)
+    except ValueError:
+        return None
+    locations: dict[str, tuple[int, int]] = {}
+    block = 0
+    for lob_id in ids:
+        size, kind = lob_meta[lob_id]
+        if size <= 0:
+            return None
+        if kind == LOB_KIND_BLOB:
+            byte_len = size
+            header = 0
+        elif kind == LOB_KIND_CLOB:
+            byte_len = size * 2
+            header = 1
+        else:
+            return None
+        blocks = (byte_len + LOB_BLOCK_SIZE - 1) // LOB_BLOCK_SIZE
+        locations[lob_id] = (block * LOB_BLOCK_SIZE + header, byte_len)
+        block += blocks
+    return locations, block
+
+
+class _LobFile:
+    """Acesso fail-safe ao conteúdo de LOBs de ``Database.lobs``."""
+
+    def __init__(
+        self, data: bytes | None, locations: dict[str, tuple[int, int]]
+    ) -> None:
+        self._data = data
+        self._locations = locations
+
+    def read(self, lob_id: str) -> bytes | None:
+        if self._data is None:
+            return None
+        location = self._locations.get(lob_id)
+        if location is None:
+            return None
+        offset, length = location
+        if offset < 0 or length < 0 or offset + length > len(self._data):
+            return None
+        return self._data[offset : offset + length]
+
+
+def _open_lob_file(
+    directory: Path, lob_meta: dict[str, tuple[int, int | None]]
+) -> _LobFile:
+    if not lob_meta:
+        return _LobFile(None, {})
+    computed = _lob_locations(lob_meta)
+    if computed is None:
+        logger.warning("metadados de LOB_IDS incompletos; conteúdo indeterminado")
+        return _LobFile(None, {})
+    locations, total_blocks = computed
+    path = directory / "Database.lobs"
+    if not path.exists():
+        return _LobFile(None, locations)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        logger.warning("não foi possível ler %s: %s", path, exc)
+        return _LobFile(None, locations)
+    if len(data) != total_blocks * LOB_BLOCK_SIZE:
+        logger.warning(
+            "Database.lobs com tamanho inesperado (%s bytes para %s blocos); "
+            "conteúdo indeterminado",
+            len(data),
+            total_blocks,
+        )
+        return _LobFile(None, locations)
+    return _LobFile(data, locations)
+
+
+def _clob_text(
+    lob_file: _LobFile,
+    lob_id: str,
+    meta: tuple[int, int | None],
+) -> str | None:
+    _size, kind = meta
+    if kind != LOB_KIND_CLOB:
+        return None
+    raw = lob_file.read(lob_id)
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+
+
+def product_rows(db_dir: Path | None = None) -> dict[str, list[ProductRow]] | None:
+    """Mapa ``ITEMNUMBER`` -> lista de :class:`ProductRow` (não deletados).
+
+    A lista preserva todos os registros com o mesmo ``ITEMNUMBER`` —
+    duplicidades não são escondidas; o chamador decide o que fazer.
+    ``None`` indica leitura indeterminada (mesma política de falha de
+    :func:`product_numbers`). Campos ausentes no banco vêm como ``None``;
+    conteúdo de LOB indeterminado vem como ``None`` com o tamanho
+    reportado em ``description_chars``/``picture_bytes``.
+    """
+    directory = db_dir or FAKTURAMA_DB_DIR
+    paths = _load_paths(directory)
     if paths is None:
         return None
     try:
@@ -569,7 +712,8 @@ def product_records(db_dir: Path | None = None) -> dict[str, ProductRow] | None:
     except Exception as exc:  # noqa: BLE001 - fail-safe: indeterminado
         logger.warning("não foi possível ler o banco do Fakturama: %s", exc)
         return None
-    result: dict[str, ProductRow] = {}
+    lob_file = _open_lob_file(directory, state.lob_meta)
+    result: dict[str, list[ProductRow]] = {}
     for row_id, (item, deleted) in state.rows.items():
         if deleted or not item or not item.strip():
             continue
@@ -587,48 +731,46 @@ def product_records(db_dir: Path | None = None) -> dict[str, ProductRow] | None:
         raw_description = record.get("DESCRIPTION")
         description: str | None = None
         description_chars: int | None = None
+        description_text: str | None = None
         if raw_description is not None:
-            if raw_description.isdigit() and raw_description in state.lob_lengths:
-                description_chars = state.lob_lengths[raw_description]
+            if raw_description.isdigit():
+                meta = state.lob_meta.get(raw_description)
+                if meta is not None:
+                    description_chars = meta[0]
+                    description_text = _clob_text(lob_file, raw_description, meta)
             else:
                 description = raw_description
         raw_picture = record.get("PICTURE")
         picture_bytes: int | None = None
+        picture_sha256: str | None = None
         if raw_picture is not None:
             if raw_picture.isdigit():
-                lob_length = state.lob_lengths.get(raw_picture)
-                if lob_length is not None:
-                    picture_bytes = lob_length
+                meta = state.lob_meta.get(raw_picture)
+                if meta is not None:
+                    picture_bytes = meta[0]
+                    if meta[1] == LOB_KIND_BLOB:
+                        data = lob_file.read(raw_picture)
+                        if data is not None:
+                            picture_sha256 = hashlib.sha256(data).hexdigest()
             else:
-                picture_bytes = _blob_size(raw_picture)
-        result[item.strip()] = ProductRow(
+                data = _blob_bytes(raw_picture)
+                if data is not None:
+                    picture_bytes = len(data)
+                    picture_sha256 = hashlib.sha256(data).hexdigest()
+        row = ProductRow(
             item_number=item.strip(),
             name=record.get("NAME"),
             gtin=record.get("GTIN"),
             description=description,
             description_chars=description_chars,
+            description_text=description_text,
             cost_price=_to_float(record.get("COSTPRICE")),
             price=_to_float(record.get("PRICE1")),
             stock=_to_float(record.get("QUANTITY")),
             category=category,
             supplier=record.get("SUPPLIERITEMNUMBER"),
             picture_bytes=picture_bytes,
+            picture_sha256=picture_sha256,
         )
+        result.setdefault(item.strip(), []).append(row)
     return result
-
-
-def lobs_contain_text(text: str, db_dir: Path | None = None) -> bool | None:
-    """Verifica se ``text`` aparece em ``Database.lobs`` (armazenado em UTF-16LE).
-
-    ``None`` indica leitura indeterminada (arquivo ausente ou ilegível).
-    """
-    directory = db_dir or FAKTURAMA_DB_DIR
-    path = directory / "Database.lobs"
-    if not path.exists():
-        return None
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        logger.warning("não foi possível ler %s: %s", path, exc)
-        return None
-    return text.encode("utf-16-le") in data

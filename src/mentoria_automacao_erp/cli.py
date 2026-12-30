@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Callable, Sequence
 
 from . import config
-from .models import RunMode
+from .models import ProductRecord, RunMode, Status
 
 logger = logging.getLogger(__name__)
+
+ConfirmCallback = Callable[[str, Sequence[str]], bool]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,6 +53,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "verifica ambiente, dependências e janela do Fakturama "
             "sem cadastrar"
+        ),
+    )
+    parser.add_argument(
+        "--allow-discard-drafts",
+        action="store_true",
+        help=(
+            "permite fechar rascunhos abertos no Fakturama que não foram "
+            "criados por esta execução (sem confirmação interativa)"
         ),
     )
     parser.add_argument(
@@ -106,7 +117,54 @@ def check_environment() -> int:
     return 0
 
 
-def execute(mode: RunMode, single_id: str | None) -> int:
+def exit_code_for(
+    records: Sequence[ProductRecord],
+    mode: RunMode,
+    single_id: str | None,
+) -> int:
+    """Código de saída conforme o escopo do modo executado.
+
+    - 0: tudo correto no escopo;
+    - 1: ``FAILED``/``VALIDATION_ERROR``/``IMAGE_NOT_FOUND`` no escopo;
+    - 3: ``NEEDS_REVIEW`` (inclui parada de segurança) no escopo.
+
+    ``dry-run`` avalia validação e imagens de toda a planilha, ignorando
+    estado histórico; ``single`` considera somente o produto escolhido;
+    ``full``/``resume``/``reprocess`` consideram todos os registros.
+    """
+    if mode is RunMode.DRY_RUN:
+        if any(
+            record.status in (Status.VALIDATION_ERROR, Status.IMAGE_NOT_FOUND)
+            for record in records
+        ):
+            return 1
+        return 0
+    if mode is RunMode.SINGLE:
+        scope = [
+            record
+            for record in records
+            if record.product.item_number == single_id
+        ]
+    else:
+        scope = list(records)
+    if any(
+        record.status
+        in (Status.FAILED, Status.VALIDATION_ERROR, Status.IMAGE_NOT_FOUND)
+        for record in scope
+    ):
+        return 1
+    if any(record.status is Status.NEEDS_REVIEW for record in scope):
+        return 3
+    return 0
+
+
+def execute(
+    mode: RunMode,
+    single_id: str | None,
+    *,
+    confirm_user_action: ConfirmCallback | None = None,
+    allow_discard_drafts: bool = False,
+) -> int:
     from .errors import FakturamaError
     from .excel_reader import SpreadsheetError
     from .registration import run
@@ -120,10 +178,13 @@ def execute(mode: RunMode, single_id: str | None) -> int:
     if mode is not RunMode.DRY_RUN:
         from .fakturama_controller import FakturamaDesktopController
 
-        controller = FakturamaDesktopController()
+        controller = FakturamaDesktopController(
+            confirm_user_action=confirm_user_action,
+            allow_discard_drafts=allow_discard_drafts,
+        )
 
     try:
-        summary, _records = run(mode, single_id=single_id, controller=controller)
+        summary, records = run(mode, single_id=single_id, controller=controller)
     except FakturamaError as exc:
         logger.error("falha na automação (etapa %s): %s", exc.stage, exc)
         return 2
@@ -132,12 +193,7 @@ def execute(mode: RunMode, single_id: str | None) -> int:
         return 2
 
     print(summary_as_text(summary))
-
-    if summary.total_failed > 0:
-        return 1
-    if summary.total_needs_review > 0:
-        return 3
-    return 0
+    return exit_code_for(records, mode, single_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -177,7 +233,11 @@ def main(argv: list[str] | None = None) -> int:
         return check_environment()
 
     mode, single_id = resolve_mode(args)
-    return execute(mode, single_id)
+    return execute(
+        mode,
+        single_id,
+        allow_discard_drafts=args.allow_discard_drafts,
+    )
 
 
 if __name__ == "__main__":

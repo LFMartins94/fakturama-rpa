@@ -1,5 +1,5 @@
 ============================================================
-  FAKTURAMA RPA v1.0.0 — Guia rápido de utilização
+  FAKTURAMA RPA v1.0.1 — Guia rápido de utilização
 ============================================================
 
 O que é?
@@ -31,8 +31,14 @@ Linha de comando (para automações)
   Fakturama-RPA.exe --resume
   Fakturama-RPA.exe --reprocess
   Fakturama-RPA.exe --check
+  Fakturama-RPA.exe --allow-discard-drafts   (só com autorização!)
   Opções extras: --log-level DEBUG|INFO|WARNING|ERROR, --help
-  Códigos de saída: 0 sucesso; 1 falhas; 2 erro; 3 revisão humana.
+  Códigos de saída:
+    0 = tudo certo no escopo do modo
+    1 = falha de cadastro/validação/imagem
+    2 = erro de execução ou configuração
+    3 = há produto em revisão humana (NEEDS_REVIEW) ou parada de
+        segurança (rascunho/diálogo)
 
 Arquivos criados automaticamente (na pasta do executável)
   logs\execution.log                  - registro da execução
@@ -54,8 +60,16 @@ Planilha (Produtos.xlsx)
 
 Dicas e segurança
   - Rode primeiro a opção 1 (validação) antes de cadastrar.
-  - Produtos cujo ID já existe no Fakturama são reconhecidos e
-    ignorados automaticamente.
+  - Produtos cujo ID já existe no Fakturama são reconhecidos: se os
+    dados conferem (incluindo descrição e conteúdo da imagem), são
+    ignorados; se divergem ou estão duplicados no banco, o robô NÃO
+    altera o ERP e marca o item para revisão humana.
+  - Se existir um rascunho aberto no Fakturama que não foi criado
+    pelo robô, ou um diálogo desconhecido, o lote para (código 3)
+    sem fechar ou clicar em nada. Resolva na interface e retome com
+    --resume; use --allow-discard-drafts somente se tiver certeza
+    de que pode descartar o rascunho.
+  - O robô só descarta rascunhos que ele mesmo criou.
   - O executável não é assinado digitalmente; o Windows SmartScreen
     pode exibir um aviso ("Mais informações" > "Executar assim mesmo").
   - A interface do Fakturama deve estar em inglês.

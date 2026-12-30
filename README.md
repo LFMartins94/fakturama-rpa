@@ -12,7 +12,7 @@ de imagens, controlando a interface do aplicativo com UI Automation.
 
 **Usar o executável (sem instalar Python):**
 
-1. Baixe `Fakturama-RPA-v1.0.0-windows-x64.zip` em
+1. Baixe `Fakturama-RPA-v1.0.1-windows-x64.zip` em
    [Releases](https://github.com/LFMartins94/fakturama-rpa/releases).
 2. Extraia para uma pasta gravável (ex.: `C:\Fakturama-RPA`).
 3. Dê dois cliques em `Fakturama-RPA.exe`.
@@ -137,7 +137,11 @@ referência dos seletores):
 - **Menu interativo** no executável, reutilizando o mesmo motor de execução.
 - **CLI completa** preservada para integrações e execuções automatizadas.
 - **Dry-run** sem abrir o Fakturama.
-- **Prevenção de duplicidades** em quatro camadas.
+- **Prevenção de duplicidades** em quatro camadas, com reconciliação por
+  conteúdo (inclui descrição em CLOB e SHA-256 da imagem) antes e depois
+  de salvar.
+- **Proteção de rascunhos e diálogos**: nada é fechado ou clicado sem
+  autorização; conflitos interrompem o lote para revisão humana.
 - **Diagnóstico de ambiente** (`--check`): caminhos, dependências e janela
   do Fakturama via UIA.
 - **Logs** (`logs/execution.log`) e **relatórios CSV** por execução.
@@ -154,18 +158,22 @@ flowchart TD
     B --> C[Estado persistente<br/>state/state.json]
     C --> D{Modo de execução}
     D -->|dry-run| R[Relatório CSV<br/>sem abrir o Fakturama]
-    D -->|single / full / resume / reprocess| E{Produto já existe<br/>no banco?}
-    E -->|sim| F[ALREADY_EXISTS<br/>não reprocessa]
+    D -->|single / full / resume / reprocess| P{Preflight de<br/>segurança}
+    P -->|rascunho/diálogo não autorizado| S[Parada de segurança<br/>NEEDS_REVIEW · exit 3]
+    P -->|ok| E{Produto já existe<br/>no banco?}
+    E -->|sim, campos conferem| F[ALREADY_EXISTS<br/>não reprocessa]
+    E -->|sim, divergente ou duplicado| M
     E -->|não| G[Abrir editor no Fakturama]
     G --> H[Preencher campos<br/>texto e números]
     H --> I[Anexar imagem]
     I --> J[Salvar pela toolbar]
-    J --> K{Confirmado no banco?}
+    J --> K{Confirmado e reconciliado<br/>no banco?}
     K -->|sim| L[SUCCESS]
     K -->|não| M[NEEDS_REVIEW<br/>reconciliação humana]
     L --> R
     F --> R
     M --> R
+    S --> R
 ```
 
 ```mermaid
@@ -174,20 +182,27 @@ sequenceDiagram
     participant DB as Banco HSQLDB (leitura)
     participant UI as Fakturama (UI)
 
+    RPA->>UI: preflight (rascunhos/diálogos)
+    alt rascunho do usuário sem autorização
+        UI-->>RPA: conflito → NEEDS_REVIEW (para o lote)
+    end
     RPA->>DB: Item Number já existe?
-    alt já existe
+    alt já existe e campos conferem (texto, números, imagem SHA-256)
         DB-->>RPA: sim
         RPA->>RPA: marca ALREADY_EXISTS e segue
+    else já existe divergente/duplicado ou leitura indeterminada
+        DB-->>RPA: divergência
+        RPA->>RPA: NEEDS_REVIEW (não altera o ERP)
     else não existe
         DB-->>RPA: não
-        RPA->>UI: discarta rascunhos + New > New product
+        RPA->>UI: descarta apenas rascunho próprio + New > New product
         RPA->>UI: preenche campos (números com digitação real + Tab)
         RPA->>UI: anexa imagem (Select a Picture)
         RPA->>UI: Save (toolbar)
-        RPA->>DB: confirma Item Number salvo?
-        alt salvo
+        RPA->>DB: confirma existência e reconcilia campos (SHA-256)
+        alt salvo e conferente
             DB-->>RPA: sim → SUCCESS
-        else não confirmado
+        else não confirmado ou divergente
             DB-->>RPA: não → NEEDS_REVIEW
         end
     end
@@ -244,27 +259,36 @@ Responsabilidades por módulo (`src/mentoria_automacao_erp/`):
 | `menu` | Menu interativo do executável (reusa `cli.execute`) |
 | `config` | `config.toml`, resolução de caminhos (fonte/frozen), logging |
 | `models` | Contratos de dados (`Product`, `ProductRecord`, `RunSummary`, `Status`) |
-| `errors` | Erros com a etapa (`stage`) e `ConfigError` |
+| `errors` | Erros com a etapa (`stage`), erros de segurança (`UserDraftConflictError`, `UnexpectedDialogError`) e `ConfigError` |
 | `excel_reader` | Leitura e normalização da planilha |
 | `validators` | Regras de validação da planilha |
 | `image_matcher` | Associação produto ↔ imagem |
-| `fakturama_db` | Replay somente-leitura do HSQLDB (produtos, categorias, LOBs) |
-| `fakturama_controller` | Automação da interface (editor, campos, imagem, save, diálogos) |
-| `registration` | Orquestração do fluxo e máquina de estados |
+| `fakturama_db` | Replay somente-leitura do HSQLDB (produtos, categorias, LOBs: CLOB/BLOB com SHA-256) |
+| `reconciliation` | Comparação campo a campo planilha × banco (texto, números, descrição, hash da imagem, duplicidade) |
+| `fakturama_controller` | Automação da interface (preflight de rascunhos/diálogos, editor, campos, imagem, save) |
+| `registration` | Orquestração do fluxo, reconciliação e máquina de estados |
 | `state` | Persistência atômica do estado por produto |
 | `reporting` | Relatório CSV e resumo da execução |
 
 ### Etapas da interface por produto
 
-1. **Pré-checagem** — `product_exists` consulta o banco (somente leitura).
-2. **Abrir editor** — descarta rascunhos, `New -> New product`, confirma
-   `Item Number` vazio.
-3. **Preencher campos** — textos e números (preço, custo, estoque).
-4. **Anexar imagem** — diálogo *Select a Picture*.
-5. **Salvar** — botão **Save** da toolbar (UIA `Save the current contents`),
-   tratando diálogos de confirmação.
-6. **Confirmação** — pós-verificação no banco (`SUCCESS` ou `NEEDS_REVIEW`).
-7. **Limpeza** — descarte de rascunhos remanescentes.
+1. **Preflight de segurança** — antes de cada produto, rascunhos abertos no
+   Fakturama que não foram criados pelo robô e diálogos desconhecidos
+   disparam `NEEDS_REVIEW` e **interrompem o lote** (exit 3); nada é
+   fechado ou clicado sem autorização.
+2. **Pré-checagem reconciliada** — consulta o banco (somente leitura) e
+   compara todos os campos; existente conferente vira `ALREADY_EXISTS`;
+   divergente, duplicado ou leitura indeterminada vira `NEEDS_REVIEW`.
+3. **Abrir editor** — descarta rascunho próprio, `New -> New product`,
+   confirma `Item Number` vazio.
+4. **Preencher campos** — textos e números (preço, custo, estoque).
+5. **Anexar imagem** — diálogo *Select a Picture*.
+6. **Salvar** — botão **Save** da toolbar (UIA `Save the current contents`);
+   apenas o diálogo conhecido `Save Parts` é tratado autonomamente.
+7. **Confirmação** — pós-verificação no banco com reconciliação completa
+   (`SUCCESS` somente com 1 registro e zero divergências; senão
+   `NEEDS_REVIEW`).
+8. **Limpeza** — descarte de rascunho próprio remanescente.
 
 ### Estrutura de pastas do repositório
 
@@ -275,7 +299,7 @@ Responsabilidades por módulo (`src/mentoria_automacao_erp/`):
 ├── Imagens Produtos/          # Imagens dos produtos
 ├── Imagens Fakturama/         # Capturas de referência da UI
 ├── docs/
-│   └── releases/v1.0.0.md     # Notas da versão
+│   └── releases/              # Notas de versão (v1.0.0, v1.0.1)
 ├── packaging/
 │   ├── Fakturama-RPA.spec     # Spec reproduzível do PyInstaller
 │   ├── exe_entry.py           # Ponto de entrada do executável
@@ -285,9 +309,9 @@ Responsabilidades por módulo (`src/mentoria_automacao_erp/`):
 │   ├── cli.py  menu.py  config.py
 │   ├── models.py  errors.py
 │   ├── excel_reader.py  validators.py  image_matcher.py
-│   ├── fakturama_db.py  fakturama_controller.py
+│   ├── fakturama_db.py  fakturama_controller.py  reconciliation.py
 │   ├── registration.py  state.py  reporting.py
-├── tests/                     # 149 testes (pytest)
+├── tests/                     # 192 testes (pytest)
 ├── tools/
 │   ├── audit_products.py      # Auditoria planilha × banco
 │   ├── fix_product_numbers.py # Recuperação de valores numéricos
@@ -300,11 +324,11 @@ Responsabilidades por módulo (`src/mentoria_automacao_erp/`):
 ## Baixar e utilizar o executável
 
 1. Acesse [Releases](https://github.com/LFMartins94/fakturama-rpa/releases)
-   e baixe `Fakturama-RPA-v1.0.0-windows-x64.zip` e o arquivo `.sha256`.
+   e baixe `Fakturama-RPA-v1.0.1-windows-x64.zip` e o arquivo `.sha256`.
 2. Verifique a integridade (PowerShell):
 
    ```powershell
-   Get-FileHash .\Fakturama-RPA-v1.0.0-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\Fakturama-RPA-v1.0.1-windows-x64.zip -Algorithm SHA256
    ```
 
 3. Extraia para uma pasta **gravável** (logs, relatórios e estado são
@@ -405,6 +429,7 @@ Alternativa via módulo: `uv run python -m mentoria_automacao_erp --dry-run`.
 | `--resume` | Retoma pendentes + `NEEDS_REVIEW` sem duplicar |
 | `--reprocess` | Reprocessa apenas registros `FAILED` |
 | `--check` | Diagnostica ambiente, dependências e janela do Fakturama |
+| `--allow-discard-drafts` | Autoriza fechar rascunhos abertos no Fakturama que não foram criados por esta execução (sem isso, o robô para e pede revisão; no menu, a confirmação é interativa `[s/N]`) |
 | `--log-level DEBUG\|INFO\|WARNING\|ERROR` | Nível de log (padrão `INFO`) |
 | `--help` | Ajuda |
 
@@ -414,8 +439,19 @@ uv run mentoria-automacao-erp --full --log-level DEBUG
 Fakturama-RPA.exe --dry-run
 ```
 
-Códigos de saída: `0` sucesso · `1` falhas de cadastro · `2` erro de
-execução/configuração · `3` há produtos em `NEEDS_REVIEW`.
+Códigos de saída (precedência `2 > 1 > 3 > 0`):
+
+| Código | Quando |
+|---|---|
+| `0` | Tudo correto no escopo do modo |
+| `1` | `FAILED`, `VALIDATION_ERROR` ou `IMAGE_NOT_FOUND` no escopo |
+| `2` | Erro de execução/configuração (continua igual para `--check`: janela fechada não reprova) |
+| `3` | `NEEDS_REVIEW` (inclui parada de segurança de rascunho/diálogo) no escopo |
+
+- `--dry-run` avalia validação e imagens de toda a planilha e **ignora
+  estado histórico** (só `VALIDATION_ERROR`/`IMAGE_NOT_FOUND` geram exit 1).
+- `--single ID` considera somente o produto selecionado.
+- `--full`, `--resume` e `--reprocess` consideram todos os registros.
 
 ## Modo dry-run
 
@@ -446,25 +482,41 @@ Resumo da execução
 
 ## Prevenção de duplicidades
 
-1. **Pré-checagem no banco**: antes de cadastrar, o Item Number é
-   consultado no HSQLDB; existentes viram `ALREADY_EXISTS` e são pulados.
+1. **Pré-checagem reconciliada no banco**: antes de cadastrar, o Item
+   Number é consultado no HSQLDB e **todos os campos são comparados**
+   (nome, categoria sem caixa, GTIN, fornecedor, descrição exata, preço,
+   custo, estoque com tolerância de 0,005 e SHA-256 da imagem). Existente
+   conferente vira `ALREADY_EXISTS` e é pulado; existente divergente,
+   **duplicado no banco** ou leitura indeterminada vira `NEEDS_REVIEW`
+   (não altera o ERP).
 2. **Estado persistente**: `state/state.json` guarda o status por produto;
    `--full` processa apenas `PENDING`.
 3. **Validação da planilha**: IDs duplicados são rejeitados antes de
    qualquer interação.
-4. **Pós-verificação**: após salvar, o Item Number é conferido no banco;
-   sem confirmação, o resultado é `NEEDS_REVIEW`, nunca sucesso silencioso.
+4. **Pós-verificação reconciliada**: após salvar, o Item Number é
+   conferido e reconciliado no banco; sem confirmação, com divergência,
+   duplicidade ou leitura indeterminada, o resultado é `NEEDS_REVIEW`,
+   nunca sucesso silencioso.
 
 > Homologado com 9 produtos (IDs 2–10): contagem exata de 9 registros no
 > banco, zero duplicatas, persistência confirmada após reiniciar o
-> Fakturama.
+> Fakturama. Extração real de 9 CLOBs de descrição e 9 BLOBs de imagem
+> (SHA-256 idêntico aos arquivos) validada no banco de homologação.
 
 ## Tratamento de erros e recuperação
 
 - Cada falha de interface levanta `FakturamaError` com a etapa (`window`,
   `open_editor`, `fill`, `image`, `save`, `cleanup`, `verify`…), registrada
   no CSV e no `state.json`.
-- Diálogos inesperados durante o save são tratados automaticamente.
+- **Proteção de rascunhos e diálogos (parada de segurança)**:
+  - O robô só descarta rascunhos criados por ele mesmo. Rascunho aberto
+    por uma pessoa exige `--allow-discard-drafts` ou confirmação
+    interativa no menu; sem autorização, nada é fechado, o produto vira
+    `NEEDS_REVIEW` (etapa `drafts`) e o lote é interrompido (exit 3).
+  - Diálogos conhecidos são tratados por whitelist (`Save Parts` no
+    contexto de salvar/descartar). Qualquer outro diálogo só é respondido
+    após confirmação; sem confirmação, nada é clicado, o produto vira
+    `NEEDS_REVIEW` (etapa `dialog`) e o lote para (exit 3).
 - Janela do Fakturama minimizada é restaurada antes de interagir.
 - Timeouts configuráveis em `config.py` (`TIMEOUT_WINDOW_S`,
   `TIMEOUT_ELEMENT_S`, `TIMEOUT_DIALOG_S`, `TIMEOUT_SAVE_S`).
@@ -492,11 +544,15 @@ uv run python tools/audit_products.py --only 4   # um produto
 ```
 
 Relê o banco do Fakturama (replay somente-leitura) e compara com a
-planilha: **nome, descrição (texto completo em LOB), imagem (tamanho do
-LOB × arquivo), GTIN, fornecedor, categoria, preço, custo e estoque**.
-Sai com `0` quando tudo confere e `1` em caso de divergência.
+planilha usando a mesma reconciliação do cadastro: **nome, descrição
+(texto completo decodificado do CLOB), imagem (conteúdo do BLOB comparado
+por SHA-256 com o arquivo), GTIN, fornecedor, categoria, preço, custo e
+estoque**. Duplicidade de Item Number, LOB com metadados ausentes ou
+tamanho inconsistente e conteúdo ilegível reprovam a auditoria. Sai com
+`0` quando tudo confere e `1` em caso de divergência.
 
-Resultado da homologação: **9/9 produtos conferem**.
+Resultado da homologação: **9/9 produtos conferem** (com descrição e
+imagem conferidas por conteúdo).
 
 ## Testes automatizados
 
@@ -504,12 +560,16 @@ Resultado da homologação: **9/9 produtos conferem**.
 uv run pytest tests/ -q
 ```
 
-**149 testes passando**, cobrindo leitura da planilha, validações,
-associação de imagens, replay do HSQLDB (escapes, LOBs, unidade de
-medida), máquina de estados, relatórios, formatação/parsing de números,
-comportamento da interface (commit numérico com Tab, restauração de
-janela minimizada), além de configuração (`config.toml`, modo frozen),
-menu interativo, CLI e diagnóstico `--check`.
+**192 testes passando**, cobrindo leitura da planilha, validações,
+associação de imagens, replay do HSQLDB (escapes, LOBs CLOB/BLOB,
+tamanhos e metadados inconsistentes, duplicidade de item, unidade de
+medida), reconciliação campo a campo (texto, números, imagem por
+SHA-256), máquina de estados (pré e pós-reconciliação, parada de
+segurança), proteção de rascunhos e diálogos, relatórios,
+formatação/parsing de números, comportamento da interface (commit
+numérico com Tab, restauração de janela minimizada), além de configuração
+(`config.toml`, modo frozen), menu interativo (confirmação), CLI, códigos
+de saída e diagnóstico `--check`.
 
 ## Instruções para gerar o executável
 
@@ -521,7 +581,7 @@ Pré-requisitos: Windows 64 bits, `uv` e dependências de desenvolvimento
 uv run pyinstaller packaging/Fakturama-RPA.spec --clean --noconfirm --distpath dist --workpath build/pyinstaller
 
 # Executável + pacote ZIP + SHA-256
-uv run python tools/build_release.py --version 1.0.0
+uv run python tools/build_release.py --version 1.0.1
 ```
 
 Notas de build:
@@ -550,8 +610,25 @@ Notas de build:
   planilha).
 - **Leitura do banco do Fakturama** por replay dos arquivos HSQLDB
   (somente leitura): os dados aparecem conforme o checkpoint do app.
+- **Leitura de LOBs (descrição/imagem)** depende do layout HSQLDB
+  observado na versão homologada (`Database.lobs` em blocos de 32.768
+  bytes, CLOB em UTF-16LE). Qualquer inconsistência de metadados, tamanho
+  ou conteúdo torna o campo **indeterminado** e o resultado é
+  `NEEDS_REVIEW` (cadastro) ou reprovação (auditoria) — nunca um falso
+  positivo.
+- **Sem correção automática de divergências**: produto existente com
+  campos diferentes da planilha não é alterado pelo robô; fica em
+  `NEEDS_REVIEW` para decisão humana.
+- **Parada de segurança por design**: rascunho aberto por uma pessoa ou
+  diálogo fora da whitelist interrompe o lote com exit 3; é necessário
+  resolver na interface (ou autorizar descarte com
+  `--allow-discard-drafts`) e retomar com `--resume`.
+- **`SUCCESS` histórico não é revalidado automaticamente**: a
+  reconciliação completa ocorre na pré-checagem e no pós-save de cada
+  execução; para conferir cadastros antigos use `tools/audit_products.py`.
 - **Sem cadastro real durante a validação do executável**: os 9 produtos
-  homologados não foram alterados.
+  homologados não foram alterados; o teste manual de rascunho apenas abre
+  um rascunho e o cancela sem salvar.
 
 ## Licença
 
@@ -580,9 +657,19 @@ Highlights:
   numeric fields with real typing + Tab commit, picture attachment via
   *Select a Picture* and toolbar Save), reading the app's HSQLDB database
   in read-only mode (replay) for pre-checks and post-save verification.
-- Four-layer duplicate prevention: database pre-check, persistent state
-  (`state/state.json`), spreadsheet duplicate validation and post-save
-  verification.
+- Four-layer duplicate prevention: content-reconciled database
+  pre-check, persistent state (`state/state.json`), spreadsheet duplicate
+  validation and content-reconciled post-save verification.
+- Safety guardrails: only self-created drafts are discarded; human-opened
+  drafts and unknown dialogs stop the batch with `NEEDS_REVIEW` and exit
+  code 3 unless explicitly authorized (`--allow-discard-drafts` or
+  interactive confirmation in the menu).
+- Full field reconciliation against the real database (description CLOB
+  text, image BLOB SHA-256, numbers with tolerance) both before and after
+  saving; existing products that diverge or are duplicated in the
+  database are never modified and are flagged for review.
+- Scoped exit codes (0 ok, 1 failures, 2 execution/config error,
+  3 needs review) for CLI automation.
 - Dry-run validation, per-run CSV reports, structured logs, resume and
   reprocess modes, interactive menu for the standalone executable, and a
   preserved CLI for automation.
@@ -590,9 +677,9 @@ Highlights:
   reproducible `.spec`), portable configuration via `config.toml` next to
   the executable, and a distribution ZIP with example data.
 - Independent audit tool comparing spreadsheet data against the
-  Fakturama database (name, description LOB, image LOB size, GTIN,
-  supplier, category, price, cost, stock).
-- **149 automated tests** passing with `pytest`; production-validated
+  Fakturama database by content (name, description CLOB text, image BLOB
+  SHA-256, GTIN, supplier, category, price, cost, stock).
+- **192 automated tests** passing with `pytest`; production-validated
   with 9 products (2–10) showing zero duplicates and persistence after
   restarting Fakturama.
 

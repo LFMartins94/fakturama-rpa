@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
@@ -62,6 +63,36 @@ def show_results(
         print_fn("Nenhum relatório encontrado em reports/.")
 
 
+def ask_confirmation(
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+    action: str,
+    details: Sequence[str],
+) -> bool:
+    """Pergunta [s/N] ao usuário antes de ação destrutiva na UI."""
+    if action == "discard_drafts":
+        print_fn(
+            "\nAtenção: há rascunho(s) aberto(s) no Fakturama que não "
+            "pertencem a esta execução:"
+        )
+        for title in details:
+            print_fn(f"  - {title}")
+        prompt = "Descartar esses rascunhos e continuar? [s/N]: "
+    else:
+        title = details[0] if details else ""
+        buttons = details[1] if len(details) > 1 else ""
+        print_fn(f"\nDiálogo inesperado no Fakturama: {title!r}")
+        print_fn(f"  Botões: {buttons}")
+        prompt = (
+            "Confirmar o diálogo (clicar no botão afirmativo) e continuar? [s/N]: "
+        )
+    try:
+        answer = input_fn(prompt).strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in {"s", "sim", "y", "yes"}
+
+
 def run_menu(
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[[str], None] = print,
@@ -70,7 +101,16 @@ def run_menu(
     if execute_fn is None:
         from .cli import execute
 
-        execute_fn = execute
+        def _interactive_execute(mode: RunMode, single: str | None) -> int:
+            return execute(
+                mode,
+                single,
+                confirm_user_action=lambda action, details: ask_confirmation(
+                    input_fn, print_fn, action, details
+                ),
+            )
+
+        execute_fn = _interactive_execute
 
     last_code = 0
     print_fn(MENU_TEXT)

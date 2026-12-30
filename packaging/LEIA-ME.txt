@@ -1,0 +1,64 @@
+============================================================
+  FAKTURAMA RPA v1.0.0 — Guia rápido de utilização
+============================================================
+
+O que é?
+  Automação RPA que cadastra produtos no Fakturama2 a partir da
+  planilha Produtos.xlsx e da pasta "Imagens Produtos", controlando
+  a interface do programa (UI Automation). Também valida a planilha,
+  evita duplicidades e gera relatórios em CSV.
+
+Requisitos
+  - Windows 10/11 (64 bits) com área de trabalho gráfica.
+  - Fakturama2 instalado e com a interface em inglês.
+  - Pasta gravável: não execute em Program Files; extraia o pacote
+    para uma pasta como C:\Fakturama-RPA.
+
+Como usar
+  1. Extraia todo o conteúdo do ZIP para uma pasta gravável.
+  2. Dê dois cliques em Fakturama-RPA.exe.
+  3. Use o menu:
+       1. Validar planilha e imagens   (não altera nada)
+       2. Cadastrar um produto         (informe o ID da planilha)
+       3. Cadastrar produtos pendentes (pula produtos já existentes)
+       4. Consultar resultados         (estado + último relatório)
+       5. Sair
+
+Linha de comando (para automações)
+  Fakturama-RPA.exe --dry-run
+  Fakturama-RPA.exe --single 2
+  Fakturama-RPA.exe --full
+  Fakturama-RPA.exe --resume
+  Fakturama-RPA.exe --reprocess
+  Fakturama-RPA.exe --check
+  Opções extras: --log-level DEBUG|INFO|WARNING|ERROR, --help
+  Códigos de saída: 0 sucesso; 1 falhas; 2 erro; 3 revisão humana.
+
+Arquivos criados automaticamente (na pasta do executável)
+  logs\execution.log                  - registro da execução
+  reports\produtos_AAAAMMDD_HHMMSS.csv - relatório por execução
+  state\state.json                    - estado por produto (idempotência)
+
+Configuração (config.toml)
+  Fica na mesma pasta do executável. Caminhos relativos são
+  resolvidos a partir dessa pasta. Para outro local de instalação
+  do Fakturama, ajuste:
+      [fakturama]
+      exe_path = 'C:\Program Files\Fakturama2\Fakturama.exe'
+      db_dir   = 'C:\Program Files\Fakturama2\Database'
+
+Planilha (Produtos.xlsx)
+  Aba "Planilha1" com as colunas:
+  ID | Nome | Categoria | GTIN | Supplier | Descrição | Imagem | Preço | Custo | Estoque
+  A coluna Imagem é o nome do arquivo dentro de "Imagens Produtos".
+
+Dicas e segurança
+  - Rode primeiro a opção 1 (validação) antes de cadastrar.
+  - Produtos cujo ID já existe no Fakturama são reconhecidos e
+    ignorados automaticamente.
+  - O executável não é assinado digitalmente; o Windows SmartScreen
+    pode exibir um aviso ("Mais informações" > "Executar assim mesmo").
+  - A interface do Fakturama deve estar em inglês.
+
+Licença: MIT.
+Projeto: https://github.com/LFMartins94/fakturama-rpa

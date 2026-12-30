@@ -1,0 +1,26 @@
+[project]
+name = "mentoria-automacao-erp"
+version = "1.0.0"
+description = "Automação RPA de cadastro de produtos no Fakturama2 a partir de planilha Excel"
+readme = "README.md"
+authors = [
+    { name = "LFMartins94", email = "luiz.felip94@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "pywinauto>=0.6.9",
+]
+
+[project.scripts]
+mentoria-automacao-erp = "mentoria_automacao_erp:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+]

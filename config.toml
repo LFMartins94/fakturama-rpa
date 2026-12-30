@@ -1,0 +1,15 @@
+# Configuração do Fakturama RPA
+# Caminhos relativos são resolvidos a partir da pasta do executável
+# (ou da raiz do projeto, quando executado pelo código-fonte).
+# Caminhos absolutos também são aceitos.
+
+[fakturama]
+exe_path = 'C:\Program Files\Fakturama2\Fakturama.exe'
+db_dir   = 'C:\Program Files\Fakturama2\Database'
+
+[paths]
+spreadsheet = "Produtos.xlsx"
+images_dir  = "Imagens Produtos"
+logs_dir    = "logs"
+reports_dir = "reports"
+state_dir   = "state"
